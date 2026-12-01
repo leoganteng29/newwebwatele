@@ -135,3 +135,40 @@ export function blockFileName(block, index) {
   const raw = block.name || `file${index + 1}.${EXT[block.lang] || 'txt'}`;
   return raw.replace(/[^\w.-]/g, '_');
 }
+
+// ---- Mode AI: minim pertanyaan, jawab lewat reply ----
+
+// Ditambahkan di depan pesan saat mode AI aktif agar AI tidak banyak bertanya.
+export const MODE_INSTRUCTION =
+  'Aturan: jangan banyak bertanya. Kerjakan langsung dengan asumsi yang wajar. ' +
+  'Hanya jika benar-benar tidak bisa dikerjakan tanpa info tambahan (misalnya nama, tujuan, atau pilihan penting), ' +
+  'tulis baris pertama persis "[PERTANYAAN]" lalu maksimal 3 pertanyaan singkat bernomor, tanpa kode atau hasil apa pun.\n\n';
+
+const QUESTION_MARKER = /^\s*\[\s*PERTANYAAN\s*\]\s*:?\s*/i;
+
+// Menghapus penanda [PERTANYAAN] dari awal jawaban.
+export function stripQuestionMarker(text) {
+  return String(text || '').replace(QUESTION_MARKER, '').trim();
+}
+
+// Mengembalikan teks pertanyaan jika jawaban AI berupa permintaan info tambahan, atau '' jika bukan.
+// Penanda [PERTANYAAN] dipakai utama; cadangannya: tanpa kode, pendek, dan berisi 2+ baris tanya.
+export function detectQuestions(answer) {
+  const text = String(answer || '').trim();
+  if (!text) return '';
+  if (QUESTION_MARKER.test(text)) return stripQuestionMarker(text);
+  if (text.includes('```') || text.length > 1500) return '';
+  const questionLines = text.split('\n').filter((l) => l.includes('?')).length;
+  return questionLines >= 2 ? text : '';
+}
+
+const clip = (s, n) => String(s || '').slice(0, n);
+
+// Menyusun permintaan akhir dari permintaan awal + pertanyaan bot + jawaban pengguna.
+export function buildResumeText({ original, questions }, userAnswer) {
+  return `Permintaan awal pengguna:\n${clip(original, 2000)}\n\n` +
+    `Pertanyaan yang kamu ajukan:\n${clip(questions, 600)}\n\n` +
+    `Jawaban pengguna:\n${clip(userAnswer, 700)}\n\n` +
+    'Sekarang langsung kerjakan permintaan awal memakai jawaban tersebut. ' +
+    'Jangan bertanya lagi; untuk hal yang belum jelas, pakai asumsi yang wajar.';
+}

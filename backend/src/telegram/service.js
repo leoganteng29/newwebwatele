@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import TelegramBot from 'node-telegram-bot-api';
 import { prisma, io, log } from '../index.js';
 import { generateLicenseKey, hashLicenseKey } from '../licenses/crypto.js';
-import { PROVIDERS, FALLBACK, MAX_INPUT, TEXT_EXT, askAi, splitAiArgs, cleanAiText, splitForTelegram, extractCodeBlocks, blockFileName } from './ai.js';
+import { PROVIDERS, FALLBACK, MAX_INPUT, TEXT_EXT, askAi, splitAiArgs, cleanAiText, splitForTelegram, extractCodeBlocks, blockFileName, MODE_INSTRUCTION, detectQuestions, stripQuestionMarker, buildResumeText } from './ai.js';
 import { buildZip, readZip } from './files.js';
 
 const instances = new Map();
@@ -883,6 +883,15 @@ const aiLastUse = new Map();   // `${botId}:${userId}` -> waktu terakhir (cooldo
 const aiMode = new Map();      // `${botId}:${chatId}` -> provider untuk mode AI
 const aiSessions = new Map();  // `${botId}:${chatId}` -> { provider, session }
 const aiKey = (botId, chatId) => `${botId}:${telegramId(chatId)}`;
+// Pertanyaan bot yang menunggu balasan (reply): `${botId}:${chatId}:${messageId}` -> konteks permintaan.
+const aiPending = new Map();
+const PENDING_TTL = 60 * 60 * 1000;
+const pendingKey = (botId, chatId, messageId) => `${aiKey(botId, chatId)}:${messageId}`;
+function prunePending() {
+  const now = Date.now();
+  for (const [k, v] of aiPending) if (now - v.at > PENDING_TTL) aiPending.delete(k);
+  while (aiPending.size > 500) aiPending.delete(aiPending.keys().next().value);
+}
 async function sendFile(bot, chatId, name, buffer, caption) {
   const form = new FormData();
   form.append('chat_id', String(chatId));
@@ -921,11 +930,11 @@ async function telegramFileBuffer(token, fileId) {
 }
 
 // Satu jalur untuk semua provider AI: command, mode AI, gambar, dan file teks.
-async function runAi({ bot, token, row, msg, providerKey, raw, fromMode }) {
+async function runAi({ bot, token, row, msg, providerKey, raw, fromMode, resume = null }) {
   const chatId = msg.chat.id;
   const key = aiKey(row.id, chatId);
   try {
-    if (fromMode) {
+    if (fromMode && !resume) {
       const last = aiLastUse.get(aiKey(row.id, msg.from?.id)) || 0;
       if (Date.now() - last < 3000) return; // mode AI diam saat cooldown agar tidak spam
     }
@@ -939,43 +948,51 @@ async function runAi({ bot, token, row, msg, providerKey, raw, fromMode }) {
     if (!session && fromMode && stored && stored.provider === provider) session = stored.session;
 
     let image = '';
-    const photo = msg.photo?.length ? msg.photo[msg.photo.length - 1] : null;
-    const doc = msg.document || null;
-    if (doc) {
-      const name = doc.file_name || 'file.txt';
-      const isZip = /\.zip$/i.test(name);
-      const limit = isZip ? 1024 * 1024 : 200 * 1024;
-      if ((!isZip && !TEXT_EXT.test(name)) || (doc.file_size || 0) > limit) {
-        return aiReply(bot, chatId, 'Format file belum didukung. Kirim file teks (.txt, .js, .json, .html, dll.) maks 200 KB, file .zip maks 1 MB, atau kirim gambar.');
+    if (resume) {
+      // Jawaban atas pertanyaan bot: permintaan awal + jawaban langsung dikerjakan.
+      text = buildResumeText(resume, parsed.text);
+      provider = resume.provider;
+      image = resume.image || '';
+    } else {
+      const photo = msg.photo?.length ? msg.photo[msg.photo.length - 1] : null;
+      const doc = msg.document || null;
+      if (doc) {
+        const name = doc.file_name || 'file.txt';
+        const isZip = /\.zip$/i.test(name);
+        const limit = isZip ? 1024 * 1024 : 200 * 1024;
+        if ((!isZip && !TEXT_EXT.test(name)) || (doc.file_size || 0) > limit) {
+          return aiReply(bot, chatId, 'Format file belum didukung. Kirim file teks (.txt, .js, .json, .html, dll.) maks 200 KB, file .zip maks 1 MB, atau kirim gambar.');
+        }
+        const buf = await telegramFileBuffer(token, doc.file_id);
+        if (isZip) {
+          let entries;
+          try { entries = readZip(buf); } catch { return aiReply(bot, chatId, 'File zip tidak bisa dibaca. Pastikan file tidak rusak.'); }
+          const content = entries
+            .filter((f) => TEXT_EXT.test(f.name))
+            .slice(0, 20)
+            .map((f) => `--- ${f.name} ---\n${f.data.toString('utf8').slice(0, 1500)}`)
+            .join('\n\n')
+            .slice(0, 3000);
+          if (!content) return aiReply(bot, chatId, 'Zip ini tidak berisi file teks yang bisa dibaca (.js, .html, .json, dll.).');
+          text = `Isi zip ${name}:\n${content}\n\n${text || 'Jelaskan isi zip ini.'}`;
+        } else {
+          const content = buf.toString('utf8').slice(0, 3000);
+          text = `Isi file ${name}:\n${content}\n\n${text || 'Jelaskan isi file ini.'}`;
+        }
       }
-      const buf = await telegramFileBuffer(token, doc.file_id);
-      if (isZip) {
-        let entries;
-        try { entries = readZip(buf); } catch { return aiReply(bot, chatId, 'File zip tidak bisa dibaca. Pastikan file tidak rusak.'); }
-        const content = entries
-          .filter((f) => TEXT_EXT.test(f.name))
-          .slice(0, 20)
-          .map((f) => `--- ${f.name} ---\n${f.data.toString('utf8').slice(0, 1500)}`)
-          .join('\n\n')
-          .slice(0, 3000);
-        if (!content) return aiReply(bot, chatId, 'Zip ini tidak berisi file teks yang bisa dibaca (.js, .html, .json, dll.).');
-        text = `Isi zip ${name}:\n${content}\n\n${text || 'Jelaskan isi zip ini.'}`;
-      } else {
-        const content = buf.toString('utf8').slice(0, 3000);
-        text = `Isi file ${name}:\n${content}\n\n${text || 'Jelaskan isi file ini.'}`;
+      if (photo) {
+        if (!process.env.PUBLIC_API_URL) return aiReply(bot, chatId, 'Fitur gambar belum aktif: PUBLIC_API_URL belum diisi di server.');
+        image = `${process.env.PUBLIC_API_URL}/api/telegram/file/${row.id}/${encodeURIComponent(photo.file_id)}`;
+        provider = 'chatgpt';
+        text = text || 'Jelaskan gambar ini.';
       }
+      if (!text) return aiReply(bot, chatId, 'Tulis pesan atau pertanyaannya.');
+      if (text.length > MAX_INPUT) return aiReply(bot, chatId, `Pesan maksimal ${MAX_INPUT} karakter.`);
     }
-    if (photo) {
-      if (!process.env.PUBLIC_API_URL) return aiReply(bot, chatId, 'Fitur gambar belum aktif: PUBLIC_API_URL belum diisi di server.');
-      image = `${process.env.PUBLIC_API_URL}/api/telegram/file/${row.id}/${encodeURIComponent(photo.file_id)}`;
-      provider = 'chatgpt';
-      text = text || 'Jelaskan gambar ini.';
-    }
-    if (!text) return aiReply(bot, chatId, 'Tulis pesan atau pertanyaannya.');
-    if (text.length > MAX_INPUT) return aiReply(bot, chatId, `Pesan maksimal ${MAX_INPUT} karakter.`);
 
+    const askText = fromMode && !resume ? MODE_INSTRUCTION + text : text;
     const opts = (p) => ({
-      text,
+      text: askText,
       session: PROVIDERS[p].session ? session : '',
       search: parsed.search,
       image: PROVIDERS[p].image ? image : '',
@@ -1003,13 +1020,40 @@ async function runAi({ bot, token, row, msg, providerKey, raw, fromMode }) {
     }
     if (!result) return aiReply(bot, chatId, 'Maaf, AI sedang sibuk. Pesan kamu sudah diterima, coba kirim lagi sebentar lagi.');
 
-    const wantsFile = /\b(kirim|kasih|berikan|minta)\b[\s\S]*\b(file|zip|js|html|css|json|txt|kode)\b/i.test(parsed.text);
-    const wantsZip = /\bzip\b/i.test(parsed.text);
+    const request = resume ? `${resume.request} ${parsed.text}` : parsed.text;
+    const wantsFile = /\b(kirim|kasih|berikan|minta)\b[\s\S]*\b(file|zip|js|html|css|json|txt|kode)\b/i.test(request);
+    const wantsZip = /\bzip\b/i.test(request);
     let answer = cleanAiText(result.text);
-    if (PROVIDERS[used].session && result.session) {
-      aiSessions.set(key, { provider: used, session: result.session });
-      answer += `\n\nSession: ${result.session}\nLanjutkan dengan: /${used} session=${result.session} <pesan>`;
+    const hasSession = Boolean(PROVIDERS[used].session && result.session);
+    if (hasSession) aiSessions.set(key, { provider: used, session: result.session });
+
+    // Mode AI: jika AI butuh info tambahan, kirim pertanyaannya; pengguna menjawab dengan reply.
+    if (fromMode && !resume) {
+      const questions = detectQuestions(answer);
+      if (questions) {
+        const parts = splitForTelegram(questions + '\n\n↩️ Balas (reply) pesan ini dengan jawabanmu, nanti langsung saya kerjakan.');
+        const pending = {
+          original: text,
+          request: parsed.text,
+          questions,
+          provider: used,
+          image,
+          userId: telegramId(msg.from?.id),
+          at: Date.now(),
+        };
+        prunePending();
+        for (const part of parts.slice(0, 3)) {
+          const sent = await bot.sendMessage(chatId, part);
+          const id = sent?.result?.message_id;
+          if (id) aiPending.set(pendingKey(row.id, chatId, id), pending);
+        }
+        await log(row.userId, row.id, 'Command executed', `Telegram AI ${used} (mode, tanya)`);
+        return;
+      }
     }
+    if (fromMode) answer = stripQuestionMarker(answer) || answer;
+    if (resume) aiPending.delete(resume.key);
+    if (hasSession) answer += `\n\nSession: ${result.session}\nLanjutkan dengan: /${used} session=${result.session} <pesan>`;
     if (wantsFile) {
       try {
         await sendRequestedFiles(bot, chatId, answer, wantsZip);
@@ -1040,7 +1084,7 @@ async function handleModeAi(bot, msg, row, args) {
       return true;
     }
     aiMode.set(key, provider);
-    await bot.sendMessage(chatId, `Mode AI aktif (${provider}). Bot akan membalas pesan tanpa prefix. Kirim /modeai off untuk mematikan.`);
+    await bot.sendMessage(chatId, `Mode AI aktif (${provider}). Bot akan membalas pesan tanpa prefix dan langsung mengerjakan. Jika perlu info tambahan, bot bertanya dan kamu jawab dengan reply pesan pertanyaannya. Kirim /modeai off untuk mematikan.`);
     await log(row.userId, row.id, 'Mode AI diaktifkan', `Telegram ${provider}`);
     return true;
   }
@@ -1108,7 +1152,18 @@ async function handleIncomingAi(bot, token, botId, msg) {
     return;
   }
   const mode = aiMode.get(aiKey(botId, msg.chat.id));
-  if (mode) return runAi({ bot, token, row, msg, providerKey: mode, raw, fromMode: true });
+  if (mode) {
+    // Reply ke pertanyaan bot (dari pengguna yang sama) -> langsung dikerjakan dengan konteks awal.
+    const repliedId = msg.reply_to_message?.message_id;
+    if (hasText && repliedId) {
+      const key = pendingKey(botId, msg.chat.id, repliedId);
+      const pending = aiPending.get(key);
+      if (pending && Date.now() - pending.at <= PENDING_TTL && pending.userId === telegramId(msg.from.id)) {
+        return runAi({ bot, token, row, msg, providerKey: pending.provider, raw, fromMode: true, resume: { ...pending, key } });
+      }
+    }
+    return runAi({ bot, token, row, msg, providerKey: mode, raw, fromMode: true });
+  }
   // File tanpa command dan tanpa mode AI: beri petunjuk singkat.
   if (msg.document && (/\.zip$/i.test(msg.document.file_name || '') || TEXT_EXT.test(msg.document.file_name || ''))) {
     await bot.sendMessage(msg.chat.id, 'Untuk membaca file ini, kirim dengan caption /chatbot <pertanyaan>, atau aktifkan /modeai on.');
