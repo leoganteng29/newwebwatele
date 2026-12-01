@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import TelegramBot from 'node-telegram-bot-api';
 import { prisma, io, log } from '../index.js';
 import { generateLicenseKey, hashLicenseKey } from '../licenses/crypto.js';
-import { PROVIDERS, FALLBACK, MAX_INPUT, TEXT_EXT, askAi, splitAiArgs, cleanAiText, splitForTelegram, extractCodeBlocks, blockFileName, MODE_INSTRUCTION, detectQuestions, stripQuestionMarker, buildResumeText } from './ai.js';
+import { PROVIDERS, FALLBACK, MAX_INPUT, TEXT_EXT, askAi, splitAiArgs, cleanAiText, splitForTelegram, extractCodeBlocks, blockFileName, MODE_INSTRUCTION, detectQuestions, stripQuestionMarker, buildResumeText, wantsExplicitFile, wantsCreateFile, stripCodeBlocks, mentionsFile, guessAnswerFile } from './ai.js';
 import { buildZip, readZip } from './files.js';
 
 const instances = new Map();
@@ -912,7 +912,7 @@ async function aiReply(bot, chatId, text) {
 // Permintaan "kirim file/zip/js/html": blok kode dijadikan file (atau zip).
 async function sendRequestedFiles(bot, chatId, answer, wantZip) {
   const blocks = extractCodeBlocks(answer);
-  if (!blocks.length) return sendFile(bot, chatId, 'jawaban.txt', Buffer.from(answer, 'utf8'), 'Berikut isinya dalam bentuk file.');
+  if (!blocks.length) return sendFile(bot, chatId, guessAnswerFile(answer), Buffer.from(answer, 'utf8'), 'Berikut isinya dalam bentuk file.');
   if (wantZip || blocks.length > 1) {
     const files = blocks.map((b, i) => ({ name: blockFileName(b, i), data: Buffer.from(b.code, 'utf8') }));
     return sendFile(bot, chatId, 'project.zip', buildZip(files), 'Berisi: ' + files.map((f) => f.name).join(', '));
@@ -1021,7 +1021,7 @@ async function runAi({ bot, token, row, msg, providerKey, raw, fromMode, resume 
     if (!result) return aiReply(bot, chatId, 'Maaf, AI sedang sibuk. Pesan kamu sudah diterima, coba kirim lagi sebentar lagi.');
 
     const request = resume ? `${resume.request} ${parsed.text}` : parsed.text;
-    const wantsFile = /\b(kirim|kasih|berikan|minta)\b[\s\S]*\b(file|zip|js|html|css|json|txt|kode)\b/i.test(request);
+    const explicitFile = wantsExplicitFile(request);
     const wantsZip = /\bzip\b/i.test(request);
     let answer = cleanAiText(result.text);
     const hasSession = Boolean(PROVIDERS[used].session && result.session);
@@ -1054,9 +1054,21 @@ async function runAi({ bot, token, row, msg, providerKey, raw, fromMode, resume 
     if (fromMode) answer = stripQuestionMarker(answer) || answer;
     if (resume) aiPending.delete(resume.key);
     if (hasSession) answer += `\n\nSession: ${result.session}\nLanjutkan dengan: /${used} session=${result.session} <pesan>`;
+    // File dikirim sebagai dokumen jika diminta eksplisit, diminta "buatkan ..." dan ada kode,
+    // atau (mode AI) kodenya panjang sehingga tidak enak dibaca sebagai pesan.
+    const blocks = extractCodeBlocks(answer);
+    const codeLen = blocks.reduce((n, b) => n + b.code.length, 0);
+    // Selalu file: diminta eksplisit; ada kode + diminta membuat; mode AI dengan kode >= 150 karakter;
+    // atau menyebut "file/zip/nama.ext" walau AI menjawab tanpa blok kode.
+    const wantsFile = explicitFile
+      || (blocks.length > 0 && (wantsCreateFile(request) || (fromMode && codeLen >= 150)))
+      || (blocks.length === 0 && mentionsFile(request));
     if (wantsFile) {
       try {
         await sendRequestedFiles(bot, chatId, answer, wantsZip);
+        // Penjelasan (di luar blok kode) tetap dikirim sebagai pesan singkat.
+        const note = blocks.length ? stripCodeBlocks(answer) : '';
+        if (note) await aiReply(bot, chatId, note).catch(() => {});
       } catch (e) {
         console.error('Kirim file gagal:', e.message);
         await aiReply(bot, chatId, answer);

@@ -26,3 +26,29 @@ test('susunan lanjutan memuat permintaan awal, pertanyaan, dan jawaban', () => {
   assert.match(t, /Jangan bertanya lagi/);
   assert.match(MODE_INSTRUCTION, /\[PERTANYAAN\]/);
 });
+
+import { wantsExplicitFile, wantsCreateFile, stripCodeBlocks } from '../src/telegram/ai.js';
+
+test('permintaan "buatkan ... file/web" dikenali sebagai minta file', () => {
+  assert.ok(wantsCreateFile('buatkan file index.html untuk toko'));
+  assert.ok(wantsCreateFile('bikinin website portofolio'));
+  assert.ok(wantsCreateFile('buatkan script python hitung diskon'));
+  assert.ok(wantsExplicitFile('kirim file zip nya'));
+  assert.ok(!wantsCreateFile('apa itu javascript?'));
+});
+
+test('stripCodeBlocks membuang blok kode dan menyisakan penjelasan', () => {
+  assert.equal(stripCodeBlocks('Ini filenya:\n```html\n<h1>a</h1>\n```\nSelesai.'), 'Ini filenya:\n\nSelesai.');
+  assert.equal(stripCodeBlocks('```js\nx\n```'), '');
+});
+
+import { mentionsFile, guessAnswerFile } from '../src/telegram/ai.js';
+
+test('menyebut file/ekstensi dikenali, dan ekstensi jawaban mentah ditebak', () => {
+  assert.ok(mentionsFile('buatkan file txt isi daftar belanja'));
+  assert.ok(mentionsFile('simpan jadi data.json'));
+  assert.ok(!mentionsFile('ceritakan tentang kucing'));
+  assert.equal(guessAnswerFile('<!DOCTYPE html><html></html>'), 'jawaban.html');
+  assert.equal(guessAnswerFile('{"a":1}'), 'jawaban.json');
+  assert.equal(guessAnswerFile('halo'), 'jawaban.txt');
+});

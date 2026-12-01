@@ -142,7 +142,8 @@ export function blockFileName(block, index) {
 export const MODE_INSTRUCTION =
   'Aturan: jangan banyak bertanya. Kerjakan langsung dengan asumsi yang wajar. ' +
   'Hanya jika benar-benar tidak bisa dikerjakan tanpa info tambahan (misalnya nama, tujuan, atau pilihan penting), ' +
-  'tulis baris pertama persis "[PERTANYAAN]" lalu maksimal 3 pertanyaan singkat bernomor, tanpa kode atau hasil apa pun.\n\n';
+  'tulis baris pertama persis "[PERTANYAAN]" lalu maksimal 3 pertanyaan singkat bernomor, tanpa kode atau hasil apa pun. '+
+  'Jika diminta membuat file atau kode, WAJIB tulis isinya lengkap di dalam blok kode ``` (jangan hanya menjelaskan) dan sebutkan nama file sebelum tiap blok (contoh: index.html).\n\n';
 
 const QUESTION_MARKER = /^\s*\[\s*PERTANYAAN\s*\]\s*:?\s*/i;
 
@@ -171,4 +172,30 @@ export function buildResumeText({ original, questions }, userAnswer) {
     `Jawaban pengguna:\n${clip(userAnswer, 700)}\n\n` +
     'Sekarang langsung kerjakan permintaan awal memakai jawaban tersebut. ' +
     'Jangan bertanya lagi; untuk hal yang belum jelas, pakai asumsi yang wajar.';
+}
+
+// ---- Pengiriman file ----
+
+// Permintaan eksplisit: "kirim/kasih/berikan/minta ... file/zip/js/html/..."
+const EXPLICIT_FILE = /\b(kirim|kasih|berikan|minta)\b[\s\S]*\b(file|zip|js|html|css|json|txt|kode)\b/i;
+// Permintaan membuat sesuatu: "buatkan/bikin ... file/script/web/bot/..." atau menyebut nama file.
+const CREATE_FILE = /\b(buat\w*|bikin\w*|generate|tulis\w*|susun\w*|rakit\w*)\b[\s\S]*\b(file|zip|script|skrip|kode|code|html|css|js|json|python|php|bot|web|website|halaman|aplikasi|app|project|proyek|template)\b|\b[\w-]+\.(html|css|js|json|py|php|txt|md|zip)\b|\b(file|zip)\b/i;
+
+export const wantsExplicitFile = (text) => EXPLICIT_FILE.test(String(text || ''));
+export const wantsCreateFile = (text) => CREATE_FILE.test(String(text || ''));
+
+// Jawaban tanpa blok kode (penjelasannya saja), untuk dikirim sebagai pesan setelah file.
+export function stripCodeBlocks(text) {
+  return String(text || '').replace(/```[\w+.-]*[ \t]*\n[\s\S]*?```/g, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// Menyebut kata "file"/"zip" atau nama file berekstensi -> pengguna jelas minta dokumen.
+export const mentionsFile = (text) => /\b(file|zip)\b|\b[\w-]+\.(html|css|js|json|py|php|txt|md|zip)\b/i.test(String(text || ''));
+
+// Menebak ekstensi untuk jawaban tanpa blok kode (mis. HTML mentah).
+export function guessAnswerFile(text) {
+  const t = String(text || '').trimStart();
+  if (/^<!doctype html|^<html[\s>]/i.test(t)) return 'jawaban.html';
+  if (/^[{\[][\s\S]*[}\]]\s*$/.test(t)) { try { JSON.parse(t); return 'jawaban.json'; } catch { /* bukan JSON */ } }
+  return 'jawaban.txt';
 }
