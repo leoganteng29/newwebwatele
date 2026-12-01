@@ -1047,7 +1047,7 @@ async function runAi({ bot, token, row, msg, providerKey, raw, fromMode, resume 
           const id = sent?.result?.message_id;
           if (id) aiPending.set(pendingKey(row.id, chatId, id), pending);
         }
-        await log(row.userId, row.id, 'Command executed', `Telegram AI ${used} (mode, tanya)`);
+        await log(row.userId, row.id, 'Command executed', `Telegram AI ${used} (mode, tanya)`).catch((e) => console.error('Log AI gagal:', e.message));
         return;
       }
     }
@@ -1064,10 +1064,10 @@ async function runAi({ bot, token, row, msg, providerKey, raw, fromMode, resume 
     } else {
       await aiReply(bot, chatId, answer);
     }
-    await log(row.userId, row.id, 'Command executed', `Telegram AI ${used}${fromMode ? ' (mode)' : ''}`);
+    await log(row.userId, row.id, 'Command executed', `Telegram AI ${used}${fromMode ? ' (mode)' : ''}`).catch((e) => console.error('Log AI gagal:', e.message));
   } catch (e) {
-    console.error('AI command failed:', e.message);
-    await aiReply(bot, chatId, 'Terjadi kesalahan saat memproses AI. Coba lagi.').catch(() => {});
+    console.error('AI command failed:', e);
+    await aiReply(bot, chatId, `Terjadi kesalahan saat memproses AI (${String(e.message || e).slice(0, 120)}). Coba lagi.`).catch(() => {});
   }
 }
 
