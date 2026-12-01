@@ -1,0 +1,137 @@
+// Modul AI untuk bot Telegram: daftar provider, pemanggilan API, dan pembacaan jawaban.
+// Jawaban selalu diubah menjadi teks biasa; JSON dari API tidak pernah dikirim mentah ke chat.
+
+const BASE = 'https://apiii-xrina.my.id';
+export const MAX_INPUT = 4000;
+
+// key = nama command di Telegram (/<key>)
+export const PROVIDERS = {
+  ai:         { path: '/ai/aicostum', prompt: () => process.env.AI_PROMPT || '' },
+  algolia:    { path: '/ai/algolia' },
+  blackboxai: { path: '/ai/blackbox-ai' },
+  chatbot:    { path: '/ai/chatbot', session: true, search: true },
+  chatgpt:    { path: '/ai/chatgpt', image: true },
+  clara:      { path: '/ai/clara' },
+  darkgpt:    { path: '/ai/darkgpt' },
+  deepai:     { path: '/ai/deepai' },
+  dravynai:   { path: '/ai/dravyn-ai' },
+  ethan:      { path: '/ai/ethan' },
+  feelbetter: { path: '/ai/feelbetter' },
+  freeai:     { path: '/ai/free-ai' },
+  grockai:    { path: '/ai/grockai' },
+};
+
+// Urutan cadangan jika provider utama gagal (hanya untuk pesan teks).
+export const FALLBACK = ['chatgpt', 'deepai', 'freeai', 'clara', 'grockai', 'ethan', 'dravynai', 'algolia', 'blackboxai', 'darkgpt', 'feelbetter', 'ai'];
+
+// File teks yang boleh dibaca bot.
+export const TEXT_EXT = /\.(txt|md|js|mjs|cjs|jsx|ts|tsx|json|csv|py|html|css|xml|log|sql|yml|yaml|java|c|cpp|cs|php|go|rs|rb|sh|ini|toml)$/i;
+
+// Pesan batas pemakaian/upgrade dari provider dianggap gagal agar bot pindah ke provider cadangan.
+const LIMIT_PATTERN = /usage limit|upgrade to vip|free limit|limit (has been )?reached|rate limit|quota|batas (pemakaian|penggunaan|harian)/i;
+
+const TEXT_KEYS = ['result', 'answer', 'response', 'reply', 'text', 'message', 'content', 'output', 'data'];
+const SESSION_KEYS = ['session', 'session_id', 'sessionId'];
+
+function deepString(obj, keys, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 3) return '';
+  for (const k of keys) {
+    if (typeof obj[k] === 'string' && obj[k].trim()) return obj[k].trim();
+  }
+  for (const v of Object.values(obj)) {
+    const found = deepString(v, keys, depth + 1);
+    if (found) return found;
+  }
+  return '';
+}
+
+// Mengubah respons API (teks, atau JSON) menjadi { text, session } berupa teks biasa.
+export function parseAiAnswer(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!/^[\[{]/.test(trimmed)) return { text: trimmed, session: '' };
+  try {
+    const json = JSON.parse(trimmed);
+    return { text: deepString(json, TEXT_KEYS), session: deepString(json, SESSION_KEYS) };
+  } catch {
+    return { text: '', session: '' };
+  }
+}
+
+// Memanggil satu provider. Melempar error jika gagal atau jawaban kosong.
+export async function askAi(key, { text, session = '', search = false, image = '' }) {
+  const provider = PROVIDERS[key];
+  if (!provider) throw Error('Provider tidak dikenal.');
+  const query = { text };
+  if (provider.prompt && provider.prompt()) query.prompt = provider.prompt();
+  if (provider.session && session) query.session = session;
+  if (provider.search && search) query.search = 'true';
+  if (provider.image && image) query.image = image;
+  const url = BASE + provider.path + '?' + Object.entries(query)
+    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  const raw = await res.text();
+  if (!res.ok) throw Error(`HTTP ${res.status}`);
+  const answer = parseAiAnswer(raw);
+  if (!answer.text) throw Error('Jawaban kosong.');
+  if (LIMIT_PATTERN.test(raw) || LIMIT_PATTERN.test(answer.text)) throw Error('Provider membatasi pemakaian.');
+  return answer;
+}
+
+// Memisahkan opsi dari teks: session=ID dan search=true|false.
+export function splitAiArgs(raw) {
+  let text = String(raw || '');
+  let session = '';
+  let search = false;
+  const s = text.match(/(?:^|\s)session[=:]\s*([\w-]+)/i);
+  if (s) { session = s[1]; text = text.replace(s[0], ' '); }
+  const q = text.match(/(?:^|\s)search[=:]\s*(true|false)/i);
+  if (q) { search = q[1].toLowerCase() === 'true'; text = text.replace(q[0], ' '); }
+  return { text: text.replace(/\s+/g, " ").trim(), session, search };
+}
+
+// Membersihkan pemisah yang kadang dikirim provider sebagai pengganti baris baru.
+export function cleanAiText(text) {
+  return String(text || '')
+    .replace(/(?:-=-n--)+/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{4,}/g, '\n\n\n')
+    .trim();
+}
+
+// Membagi teks menjadi potongan yang muat di satu pesan Telegram (maks 4096 karakter).
+export function splitForTelegram(text, max = 3900) {
+  const parts = [];
+  let current = '';
+  for (const line of String(text).split('\n')) {
+    let piece = line;
+    while (piece.length > max) {
+      if (current) { parts.push(current); current = ''; }
+      parts.push(piece.slice(0, max));
+      piece = piece.slice(max);
+    }
+    const next = current ? current + '\n' + piece : piece;
+    if (next.length > max) { parts.push(current); current = piece; } else current = next;
+  }
+  if (current || !parts.length) parts.push(current);
+  return parts;
+}
+
+// Mengambil blok kode ``` dari jawaban, beserta nama file jika disebut tepat sebelumnya.
+export function extractCodeBlocks(text) {
+  const blocks = [];
+  const re = /```([\w+.-]*)[ \t]*\n([\s\S]*?)```/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const before = text.slice(Math.max(0, m.index - 300), m.index);
+    const names = [...before.matchAll(/([\w.-]+\.(?:html|htm|css|js|mjs|jsx|ts|json|txt|md|py|php|xml|sql|yml|yaml))/gi)].map((x) => x[1]);
+    blocks.push({ lang: m[1].toLowerCase(), code: m[2].replace(/\n$/, ''), name: names.pop() || '' });
+  }
+  return blocks;
+}
+
+const EXT = { html: 'html', htm: 'html', css: 'css', js: 'js', javascript: 'js', mjs: 'js', jsx: 'jsx', ts: 'ts', typescript: 'ts', json: 'json', py: 'py', python: 'py', php: 'php', xml: 'xml', sql: 'sql', md: 'md', markdown: 'md', txt: 'txt', text: 'txt', sh: 'sh', bash: 'sh', yaml: 'yml', yml: 'yml' };
+
+export function blockFileName(block, index) {
+  const raw = block.name || `file${index + 1}.${EXT[block.lang] || 'txt'}`;
+  return raw.replace(/[^\w.-]/g, '_');
+}
