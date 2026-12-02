@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import TelegramBot from 'node-telegram-bot-api';
 import { prisma, io, log } from '../index.js';
 import { generateLicenseKey, hashLicenseKey } from '../licenses/crypto.js';
-import { PROVIDERS, FALLBACK, MAX_INPUT, TEXT_EXT, askAi, splitAiArgs, cleanAiText, splitForTelegram, extractCodeBlocks, blockFileName, MODE_INSTRUCTION, detectQuestions, stripQuestionMarker, buildResumeText, wantsExplicitFile, wantsCreateFile, stripCodeBlocks, mentionsFile, guessAnswerFile } from './ai.js';
+import { PROVIDERS, FALLBACK, MAX_INPUT, TEXT_EXT, askAi, splitAiArgs, cleanAiText, splitForTelegram, extractCodeBlocks, blockFileName, MODE_INSTRUCTION, detectQuestions, stripQuestionMarker, buildResumeText, wantsExplicitFile, wantsCreateFile, stripCodeBlocks, mentionsFile, guessAnswerFile, isTruncated, closeFence, buildContinuePrompt, mergeContinuation } from './ai.js';
 import { buildZip, readZip } from './files.js';
 
 const instances = new Map();
@@ -1024,6 +1024,18 @@ async function runAi({ bot, token, row, msg, providerKey, raw, fromMode, resume 
     const explicitFile = wantsExplicitFile(request);
     const wantsZip = /\bzip\b/i.test(request);
     let answer = cleanAiText(result.text);
+    // Jawaban terpotong di tengah kode: minta lanjutannya otomatis (maks 5 kali) lalu sambung.
+    for (let i = 0; i < 5 && isTruncated(answer); i++) {
+      let more = null;
+      for (let attempt = 0; attempt < 2 && !more; attempt++) {
+        try { more = await askAi(used, { text: buildContinuePrompt(answer) }); } catch (e) { console.error('AI lanjutan gagal:', e.message); }
+      }
+      if (!more) break;
+      const merged = mergeContinuation(answer, cleanAiText(more.text));
+      if (merged === answer) break;
+      answer = merged;
+    }
+    answer = closeFence(answer);
     const hasSession = Boolean(PROVIDERS[used].session && result.session);
     if (hasSession) aiSessions.set(key, { provider: used, session: result.session });
 

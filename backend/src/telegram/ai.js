@@ -199,3 +199,31 @@ export function guessAnswerFile(text) {
   if (/^[{\[][\s\S]*[}\]]\s*$/.test(t)) { try { JSON.parse(t); return 'jawaban.json'; } catch { /* bukan JSON */ } }
   return 'jawaban.txt';
 }
+
+// ---- Jawaban terpotong: lanjutkan otomatis ----
+
+const fenceCount = (t) => (String(t || '').match(/```/g) || []).length;
+
+// Jawaban terpotong jika ada blok kode yang dibuka tetapi tidak pernah ditutup.
+export const isTruncated = (text) => fenceCount(text) % 2 === 1;
+
+// Menutup blok kode yang menggantung agar tetap bisa diekstrak jadi file.
+export const closeFence = (text) => (isTruncated(text) ? String(text).replace(/\s+$/, '') + '\n```' : String(text || ''));
+
+// Permintaan lanjutan: hanya sisa kode, tanpa mengulang dan tanpa penjelasan.
+export function buildContinuePrompt(answer) {
+  const tail = String(answer || '').slice(-1200);
+  return 'Jawaban sebelumnya terpotong di tengah kode. Lanjutkan PERSIS dari karakter terakhir potongan di bawah ini, ' +
+    'tanpa mengulang bagian yang sudah ada, tanpa penjelasan, dan tanpa membuka blok kode baru. ' +
+    'Tulis hanya sisa kodenya, lalu tutup dengan ``` jika sudah selesai.\n\nPotongan terakhir:\n' + tail;
+}
+
+// Menyambung lanjutan ke jawaban lama; membuang pembuka ```lang dan bagian yang tumpang tindih.
+export function mergeContinuation(answer, more) {
+  let cont = String(more || '').replace(/^\s*```[\w+.-]*[ \t]*\n/, '').replace(/^\s*\n/, '');
+  const base = String(answer || '');
+  for (let k = Math.min(300, cont.length, base.length); k >= 8; k--) {
+    if (base.endsWith(cont.slice(0, k))) { cont = cont.slice(k); break; }
+  }
+  return base + cont;
+}

@@ -52,3 +52,17 @@ test('menyebut file/ekstensi dikenali, dan ekstensi jawaban mentah ditebak', () 
   assert.equal(guessAnswerFile('{"a":1}'), 'jawaban.json');
   assert.equal(guessAnswerFile('halo'), 'jawaban.txt');
 });
+
+import { isTruncated, closeFence, buildContinuePrompt, mergeContinuation, extractCodeBlocks } from '../src/telegram/ai.js';
+
+test('jawaban terpotong dikenali, disambung, dan bisa diekstrak penuh', () => {
+  const part1 = 'Ini:\n```html\n<html>\n<body>\n<ul style="list-style:';
+  assert.ok(isTruncated(part1));
+  assert.match(buildContinuePrompt(part1), /Potongan terakhir/);
+  const merged = mergeContinuation(part1, '```html\nlist-style: none">\n<li>a</li>\n</ul>\n</body>\n</html>\n```');
+  assert.ok(!isTruncated(merged));
+  assert.equal(extractCodeBlocks(merged)[0].code.includes('</html>'), true);
+  assert.ok(!merged.includes('list-style:list-style'));
+  const closed = closeFence(part1);
+  assert.equal(extractCodeBlocks(closed).length, 1);
+});
